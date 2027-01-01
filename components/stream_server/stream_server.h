@@ -43,15 +43,24 @@ class StreamServerComponent : public esphome::Component {
   void set_max_clients(uint8_t max_clients) { this->max_clients_ = max_clients; }
   void set_max_inactivity_time(uint32_t duration) { this->max_inactivity_time_ = duration; }
   void set_no_tcp_delay(bool enabled) { this->no_tcp_delay_ = enabled; }
+  void set_fc04_fallback_to_fc03(bool enabled) { this->fc04_fallback_to_fc03_ = enabled; }
 
   void setRegisterUint16(uint8_t unit, uint8_t function, uint16_t address, uint16_t value, uint32_t maxage);
   void setRegisterSint32(uint8_t unit, uint8_t function, uint16_t address, int32_t value, uint32_t maxage);
+
+  // Declare a register unavailable until a valid value is provided. Unlike an
+  // absent register, this produces a server failure rather than an address error.
+  void invalidateRegisterUint16(uint8_t unit, uint8_t function, uint16_t address);
+  void invalidateRegisterSint32(uint8_t unit, uint8_t function, uint16_t address);
 
  protected:
   static constexpr size_t MBAP_HEADER_SIZE = 6;
   static constexpr size_t READ_REQUEST_SIZE = 12;
   static constexpr size_t MAX_REQUEST_SIZE = 260;
-  static constexpr uint16_t MAX_REGISTERS_PER_REQUEST = 100;
+  static constexpr uint16_t MAX_REGISTERS_PER_REQUEST = 125;
+  static constexpr size_t MIN_MBAP_LENGTH = 2;  // Unit ID + function code
+  static constexpr size_t DEBUG_HEX_MAX_BYTES = 64;
+  static constexpr uint32_t EXCEPTION_LOG_INTERVAL_MS = 5000;
   static constexpr size_t MAX_RESPONSE_SIZE = 9 + MAX_REGISTERS_PER_REQUEST * 2;
 
   struct Client {
@@ -83,9 +92,16 @@ class StreamServerComponent : public esphome::Component {
   };
 
   struct ValueAge {
-    uint16_t value;
-    uint32_t updated_at;
-    uint32_t max_age;
+    uint64_t updated_at{0};
+    uint32_t max_age{0};  // 0 = no expiry
+    uint16_t value{0};
+    bool valid{false};
+  };
+
+  enum class RegisterStatus : uint8_t {
+    OK,
+    MISSING,
+    UNAVAILABLE,
   };
 
   void accept_client_();
@@ -94,7 +110,8 @@ class StreamServerComponent : public esphome::Component {
   bool flush_response_(Client &client);
   void process_request_(Client &client);
   void queue_exception_(Client &client, uint8_t unit, uint8_t function, uint8_t exception);
-  bool get_register_(uint8_t unit, uint8_t function, uint16_t address, uint16_t &value);
+  RegisterStatus get_register_(uint8_t unit, uint8_t function, uint16_t address, uint16_t &value,
+                               uint64_t now) const;
   void cleanup_clients_();
   void socket_setup_failed_(const char *operation);
 
@@ -103,6 +120,9 @@ class StreamServerComponent : public esphome::Component {
   uint32_t max_inactivity_time_{5 * 60 * 1000};
   uint8_t max_clients_{4};
   bool no_tcp_delay_{true};
+  bool fc04_fallback_to_fc03_{true};
+  bool exception_log_seen_{false};
+  uint32_t last_exception_log_{0};
   std::vector<Client> clients_{};
   std::map<UnitFunctionAddress, ValueAge> registers_{};
 };

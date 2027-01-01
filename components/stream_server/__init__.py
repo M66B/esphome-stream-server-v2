@@ -25,6 +25,7 @@ MULTI_CONF = True
 CONF_MAX_CLIENTS = "max_clients"
 CONF_MAX_INACTIVITY = "max_inactivity"
 CONF_NO_TCP_DELAY = "no_tcp_delay"
+CONF_FC04_FALLBACK_TO_FC03 = "fc04_fallback_to_fc03"
 
 ns = cg.global_ns
 StreamServerComponent = ns.class_("StreamServerComponent", cg.Component)
@@ -50,6 +51,7 @@ CONFIG_SCHEMA = cv.All(
                 CONF_MAX_INACTIVITY, default="5min"
             ): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_NO_TCP_DELAY, default=True): cv.boolean,
+            cv.Optional(CONF_FC04_FALLBACK_TO_FC03, default=True): cv.boolean,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _consume_stream_server_sockets,
@@ -64,4 +66,5 @@ async def to_code(config: ConfigType) -> None:
         var.set_max_inactivity_time(config[CONF_MAX_INACTIVITY].total_milliseconds)
     )
     cg.add(var.set_no_tcp_delay(config[CONF_NO_TCP_DELAY]))
+    cg.add(var.set_fc04_fallback_to_fc03(config[CONF_FC04_FALLBACK_TO_FC03]))
     await cg.register_component(var, config)

@@ -20,7 +20,6 @@
 #include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
-#include "esphome/core/alloc_helpers.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -75,15 +74,17 @@ void StreamServerComponent::setup() {
 }
 
 void StreamServerComponent::loop() {
-  if (this->is_failed())
+  if (this->is_failed() || !this->socket_)
     return;
 
-  this->accept_client_();
+  // Service established clients first and release closed/expired sockets
+  // before accepting a new client, so an obsolete slot cannot reject it.
   for (Client &client : this->clients_) {
     if (!client.disconnected)
       this->service_client_(client);
   }
   this->cleanup_clients_();
+  this->accept_client_();
 }
 
 void StreamServerComponent::accept_client_() {
@@ -103,13 +104,11 @@ void StreamServerComponent::accept_client_() {
 
   if (this->clients_.size() >= this->max_clients_) {
     ESP_LOGW(TAG, "Rejecting client %s: maximum of %u clients reached", peer, this->max_clients_);
-    //client_socket->shutdown(SHUT_RDWR);
     return;
   }
 
   if (client_socket->setblocking(false) != 0) {
     ESP_LOGW(TAG, "Could not make client %s non-blocking: errno %d (%s)", peer, errno, strerror(errno));
-    //client_socket->shutdown(SHUT_RDWR);
     return;
   }
 
@@ -130,8 +129,15 @@ void StreamServerComponent::service_client_(Client &client) {
   if (!this->read_request_(client) || client.disconnected)
     return;
 
-  ESP_LOGD(TAG, "Received %u bytes from %s: %s", static_cast<unsigned>(client.request_offset),
-           client.identifier.data(), format_hex(client.request.data(), client.request_offset).c_str());
+#ifdef ESPHOME_LOG_HAS_DEBUG
+  {
+    char hex[2 * DEBUG_HEX_MAX_BYTES + 1];
+    const size_t preview = std::min(client.request_offset, DEBUG_HEX_MAX_BYTES);
+    ESP_LOGD(TAG, "Received %u bytes from %s: %s%s", static_cast<unsigned>(client.request_offset),
+             client.identifier.data(), format_hex_to(hex, client.request.data(), preview),
+             preview < client.request_offset ? "..." : "");
+  }
+#endif
 
   this->process_request_(client);
   client.request_offset = 0;
@@ -146,9 +152,9 @@ bool StreamServerComponent::read_request_(Client &client) {
       const uint16_t message_length =
           (static_cast<uint16_t>(client.request[4]) << 8) | client.request[5];
       target_length = MBAP_HEADER_SIZE + message_length;
-      if (target_length > client.request.size()) {
-        ESP_LOGW(TAG, "Client %s sent an oversized frame (%u bytes)", client.identifier.data(),
-                 static_cast<unsigned>(target_length));
+      if (message_length < MIN_MBAP_LENGTH || target_length > client.request.size()) {
+        ESP_LOGW(TAG, "Client %s sent an invalid MBAP length (%u)", client.identifier.data(),
+                 static_cast<unsigned>(message_length));
         client.disconnected = true;
         return false;
       }
@@ -189,6 +195,7 @@ bool StreamServerComponent::flush_response_(Client &client) {
                                               client.response_length - client.response_offset);
     if (sent > 0) {
       client.response_offset += static_cast<size_t>(sent);
+      client.last_activity = esphome::millis();
       App.feed_wdt();
       continue;
     }
@@ -215,9 +222,10 @@ bool StreamServerComponent::flush_response_(Client &client) {
 }
 
 void StreamServerComponent::process_request_(Client &client) {
-  if (client.request_offset != READ_REQUEST_SIZE) {
-    ESP_LOGW(TAG, "Client %s sent an unsupported request length (%u bytes)", client.identifier.data(),
-             static_cast<unsigned>(client.request_offset));
+  // The reader has already bounded the MBAP length against the request buffer.
+  // Validate again before accessing unit/function, then check the PDU type
+  // before assuming it has the fixed-length read-request layout.
+  if (client.request_offset < MBAP_HEADER_SIZE + MIN_MBAP_LENGTH) {
     client.disconnected = true;
     return;
   }
@@ -226,21 +234,19 @@ void StreamServerComponent::process_request_(Client &client) {
       (static_cast<uint16_t>(client.request[2]) << 8) | client.request[3];
   const uint16_t message_length =
       (static_cast<uint16_t>(client.request[4]) << 8) | client.request[5];
+  if (protocol != 0 || MBAP_HEADER_SIZE + message_length != client.request_offset ||
+      client.request_offset > client.request.size()) {
+    ESP_LOGW(TAG, "Client %s sent an invalid MBAP header", client.identifier.data());
+    client.disconnected = true;
+    return;
+  }
+
   const uint8_t unit = client.request[6];
   const uint8_t function = client.request[7];
-  const uint16_t address =
-      (static_cast<uint16_t>(client.request[8]) << 8) | client.request[9];
-  const uint16_t count =
-      (static_cast<uint16_t>(client.request[10]) << 8) | client.request[11];
 
-  ESP_LOGD(TAG, "Transaction %u protocol %u length %u unit %u function %u address %04x count %u",
-           (static_cast<uint16_t>(client.request[0]) << 8) | client.request[1], protocol, message_length, unit,
-           function, address, count);
-
-  // A non-zero protocol ID means the MBAP header itself is invalid; there is
-  // no valid Modbus transaction to which an exception can be attached.
-  if (protocol != 0) {
-    ESP_LOGW(TAG, "Client %s used unsupported protocol ID %u", client.identifier.data(), protocol);
+  // Requests must use function codes 1..127. 0 and exception-response codes
+  // do not represent valid Modbus requests.
+  if (function == 0 || (function & 0x80) != 0) {
     client.disconnected = true;
     return;
   }
@@ -250,9 +256,27 @@ void StreamServerComponent::process_request_(Client &client) {
     return;
   }
 
-  const uint32_t range_end = static_cast<uint32_t>(address) + count;
-  if (message_length != 6 || count == 0 || count > MAX_REGISTERS_PER_REQUEST || range_end > 0x10000UL) {
+  if (client.request_offset != READ_REQUEST_SIZE || message_length != 6) {
     this->queue_exception_(client, unit, function, 0x03);  // Illegal Data Value
+    return;
+  }
+
+  const uint16_t address =
+      (static_cast<uint16_t>(client.request[8]) << 8) | client.request[9];
+  const uint16_t count =
+      (static_cast<uint16_t>(client.request[10]) << 8) | client.request[11];
+
+  ESP_LOGD(TAG, "Transaction %u unit %u function %u address %04x count %u",
+           (static_cast<uint16_t>(client.request[0]) << 8) | client.request[1], unit, function,
+           address, count);
+
+  if (count == 0 || count > MAX_REGISTERS_PER_REQUEST) {
+    this->queue_exception_(client, unit, function, 0x03);  // Illegal Data Value
+    return;
+  }
+  const uint32_t range_end = static_cast<uint32_t>(address) + count;
+  if (range_end > 0x10000UL) {
+    this->queue_exception_(client, unit, function, 0x02);  // Illegal Data Address
     return;
   }
 
@@ -268,22 +292,47 @@ void StreamServerComponent::process_request_(Client &client) {
   client.response[7] = function;
   client.response[8] = static_cast<uint8_t>(data_length);
 
+  // Use one timestamp for the entire transaction so a pair of 32-bit
+  // registers cannot expire halfway through a read.
+  const uint64_t now = esphome::millis_64();
+  bool unavailable = false;
   for (uint16_t index = 0; index < count; index++) {
     uint16_t value;
     const uint16_t register_address = static_cast<uint16_t>(address + index);
-    if (!this->get_register_(unit, function, register_address, value)) {
+    const RegisterStatus status = this->get_register_(unit, function, register_address, value, now);
+    if (status == RegisterStatus::MISSING) {
+      ESP_LOGD(TAG, "Register %04x missing for unit %u/function %u", register_address, unit, function);
       this->queue_exception_(client, unit, function, 0x02);  // Illegal Data Address
       return;
+    }
+    if (status == RegisterStatus::UNAVAILABLE) {
+      ESP_LOGD(TAG, "Register %04x unavailable for unit %u/function %u", register_address, unit, function);
+      unavailable = true;
+      continue;  // Still check the rest of the address range for missing registers.
     }
     const size_t response_index = 9 + static_cast<size_t>(index) * 2;
     client.response[response_index] = static_cast<uint8_t>(value >> 8);
     client.response[response_index + 1] = static_cast<uint8_t>(value & 0xFF);
   }
 
+  if (unavailable) {
+    // All addresses exist, but at least one measurement has not arrived
+    // or has expired. Never send a partial response with stale/zero data.
+    this->queue_exception_(client, unit, function, 0x04);  // Server Device Failure
+    return;
+  }
+
   client.response_length = 9 + data_length;
   client.response_offset = 0;
-  ESP_LOGD(TAG, "Queued response for %s: %s", client.identifier.data(),
-           format_hex(client.response.data(), client.response_length).c_str());
+#ifdef ESPHOME_LOG_HAS_DEBUG
+  {
+    char hex[2 * DEBUG_HEX_MAX_BYTES + 1];
+    const size_t preview = std::min(client.response_length, DEBUG_HEX_MAX_BYTES);
+    ESP_LOGD(TAG, "Queued %u bytes for %s: %s%s", static_cast<unsigned>(client.response_length),
+             client.identifier.data(), format_hex_to(hex, client.response.data(), preview),
+             preview < client.response_length ? "..." : "");
+  }
+#endif
 }
 
 void StreamServerComponent::queue_exception_(Client &client, uint8_t unit, uint8_t function, uint8_t exception) {
@@ -299,8 +348,18 @@ void StreamServerComponent::queue_exception_(Client &client, uint8_t unit, uint8
   client.response_length = 9;
   client.response_offset = 0;
 
-  ESP_LOGW(TAG, "Queued Modbus exception %u for client %s: %s", exception, client.identifier.data(),
-           format_hex(client.response.data(), client.response_length).c_str());
+  // Rate-limit warning output, not the actual Modbus replies.
+  const uint32_t now = esphome::millis();
+  if (!this->exception_log_seen_ || now - this->last_exception_log_ >= EXCEPTION_LOG_INTERVAL_MS) {
+    this->exception_log_seen_ = true;
+    this->last_exception_log_ = now;
+    char hex[2 * 9 + 1];
+    ESP_LOGW(TAG, "Queued Modbus exception %u for client %s: %s", exception, client.identifier.data(),
+             format_hex_to(hex, client.response.data(), client.response_length));
+  } else {
+    ESP_LOGD(TAG, "Queued Modbus exception %u for client %s (warning rate-limited)", exception,
+             client.identifier.data());
+  }
 }
 
 void StreamServerComponent::cleanup_clients_() {
@@ -330,7 +389,7 @@ void StreamServerComponent::setRegisterUint16(uint8_t unit, uint8_t function, ui
     ESP_LOGW(TAG, "Ignoring register %04x with unsupported function %u", address, function);
     return;
   }
-  this->registers_[{unit, function, address}] = {value, esphome::millis(), maxage};
+  this->registers_[{unit, function, address}] = {esphome::millis_64(), maxage, value, true};
 }
 
 void StreamServerComponent::setRegisterSint32(uint8_t unit, uint8_t function, uint16_t address,
@@ -345,32 +404,50 @@ void StreamServerComponent::setRegisterSint32(uint8_t unit, uint8_t function, ui
   }
 
   const uint32_t raw_value = static_cast<uint32_t>(value);
-  const uint32_t now = esphome::millis();
+  const uint64_t now = esphome::millis_64();
 
   // Preserve the original component's low-word-first register ordering.
   this->registers_[{unit, function, address}] = {
-      static_cast<uint16_t>(raw_value & 0xFFFF), now, maxage};
+      now, maxage, static_cast<uint16_t>(raw_value & 0xFFFF), true};
   this->registers_[{unit, function, static_cast<uint16_t>(address + 1)}] = {
-      static_cast<uint16_t>(raw_value >> 16), now, maxage};
+      now, maxage, static_cast<uint16_t>(raw_value >> 16), true};
 }
 
-bool StreamServerComponent::get_register_(uint8_t unit, uint8_t function, uint16_t address,
-                                          uint16_t &value) {
-  const auto reg = this->registers_.find({unit, function, address});
-  if (reg == this->registers_.end()) {
-    ESP_LOGW(TAG, "Address %04x not available for unit %u/function %u", address, unit, function);
-    return false;
+void StreamServerComponent::invalidateRegisterUint16(uint8_t unit, uint8_t function, uint16_t address) {
+  if (function != 3 && function != 4) {
+    ESP_LOGW(TAG, "Ignoring invalidation of register %04x with unsupported function %u", address, function);
+    return;
   }
+  this->registers_[{unit, function, address}].valid = false;
+}
 
-  const uint32_t now = esphome::millis();
-  if (reg->second.max_age != 0 && now - reg->second.updated_at >= reg->second.max_age) {
-    ESP_LOGW(TAG, "Value at address %04x expired %u ms ago", address,
-             static_cast<unsigned>(now - reg->second.updated_at - reg->second.max_age));
-    return false;
+void StreamServerComponent::invalidateRegisterSint32(uint8_t unit, uint8_t function, uint16_t address) {
+  if (address == 0xFFFF || (function != 3 && function != 4)) {
+    ESP_LOGW(TAG, "Ignoring invalidation of 32-bit register %04x/function %u", address, function);
+    return;
   }
+  this->registers_[{unit, function, address}].valid = false;
+  this->registers_[{unit, function, static_cast<uint16_t>(address + 1)}].valid = false;
+}
+
+StreamServerComponent::RegisterStatus StreamServerComponent::get_register_(
+    uint8_t unit, uint8_t function, uint16_t address, uint16_t &value, uint64_t now) const {
+  auto reg = this->registers_.find({unit, function, address});
+
+  // The EM24 exposes the same data through FC03 and FC04. A separately
+  // declared FC04 value always takes precedence, even if it is unavailable.
+  if (reg == this->registers_.end() && function == 4 && this->fc04_fallback_to_fc03_)
+    reg = this->registers_.find({unit, 3, address});
+
+  if (reg == this->registers_.end())
+    return RegisterStatus::MISSING;
+
+  if (!reg->second.valid ||
+      (reg->second.max_age != 0 && now - reg->second.updated_at >= reg->second.max_age))
+    return RegisterStatus::UNAVAILABLE;
 
   value = reg->second.value;
-  return true;
+  return RegisterStatus::OK;
 }
 
 void StreamServerComponent::dump_config() {
@@ -379,6 +456,7 @@ void StreamServerComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Maximum clients: %u", this->max_clients_);
   ESP_LOGCONFIG(TAG, "  Maximum inactivity: %u ms", static_cast<unsigned>(this->max_inactivity_time_));
   ESP_LOGCONFIG(TAG, "  TCP no-delay: %s", YESNO(this->no_tcp_delay_));
+  ESP_LOGCONFIG(TAG, "  FC04 fallback to FC03: %s", YESNO(this->fc04_fallback_to_fc03_));
 
   bool address_found = false;
   for (const auto &ip : network::get_ip_addresses()) {
@@ -394,19 +472,16 @@ void StreamServerComponent::dump_config() {
 }
 
 void StreamServerComponent::on_shutdown() {
-  //for (Client &client : this->clients_)
-  //  client.socket->shutdown(SHUT_RDWR);
-  //this->clients_.clear();
-
   if (this->socket_) {
     this->socket_->close();
     this->socket_.reset();
   }
+  // Socket unique_ptr destructors release the connected sockets as well.
+  this->clients_.clear();
 }
 
 void StreamServerComponent::socket_setup_failed_(const char *operation) {
   ESP_LOGE(TAG, "Socket %s failed: errno %d (%s)", operation, errno, strerror(errno));
-  //static_cast<void>(operation);
   if (this->socket_) {
     this->socket_->close();
     this->socket_.reset();
