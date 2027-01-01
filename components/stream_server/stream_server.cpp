@@ -20,6 +20,7 @@
 #include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/alloc_helpers.h"
 
 #include <algorithm>
 #include <cerrno>
